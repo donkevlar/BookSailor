@@ -66,6 +66,11 @@ class WebsiteNavigationRPA:
             urls.append(url)
         return urls
 
+    def _redact_url(self, url: str) -> str:
+        if self.browserless_token and self.browserless_token in url:
+            return url.replace(self.browserless_token, "***")
+        return url
+
     def _execute_browserless(self, script: str) -> Any:
         errors = []
         headers = {
@@ -74,6 +79,7 @@ class WebsiteNavigationRPA:
         }
 
         for url in self._function_urls():
+            safe_url = self._redact_url(url)
             for payload_mode in ("raw", "json"):
                 try:
                     if payload_mode == "raw":
@@ -92,7 +98,15 @@ class WebsiteNavigationRPA:
                         return {"value": response.text}
 
                 except requests.RequestException as exc:
-                    errors.append(f"{payload_mode} {url}: {exc}")
+                    body = ""
+                    if getattr(exc, "response", None) is not None:
+                        body_text = (exc.response.text or "").strip()
+                        if body_text:
+                            body = f" ({body_text[:200]})"
+                    err_msg = str(exc)
+                    if self.browserless_token:
+                        err_msg = err_msg.replace(self.browserless_token, "***")
+                    errors.append(f"{payload_mode} {safe_url}: {err_msg}{body}")
 
         raise RuntimeError("Browserless request failed: " + " | ".join(errors))
 
@@ -100,7 +114,7 @@ class WebsiteNavigationRPA:
     def verify_browserless_connection(cls) -> tuple[bool, str]:
         probe = cls(base_url="https://example.com")
         script = """
-module.exports = async ({ page }) => {
+export default async ({ page }) => {
   await page.goto('https://example.com', { waitUntil: 'domcontentloaded' });
   return { ok: true, title: await page.title() };
 };
@@ -124,7 +138,7 @@ module.exports = async ({ page }) => {
         }
         payload_json = json.dumps(payload)
         return f"""
-module.exports = async ({{ page }}) => {{
+export default async ({{ page }}) => {{
   const payload = {payload_json};
 
   const maybeLogin = async () => {{

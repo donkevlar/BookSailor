@@ -235,6 +235,8 @@ class TestRPASingleShotDownload(unittest.TestCase):
             client = rpa_mod.WebsiteNavigationRPA(base_url="https://audiobookbay.lu")
 
             script = client._build_script("download", url="https://audiobookbay.lu/abss/test")
+            self.assertIn("export default async", script)
+            self.assertNotIn("module.exports", script)
             self.assertNotIn("page.$x", script)
             self.assertIn("Torrent Free Downloads", script)
 
