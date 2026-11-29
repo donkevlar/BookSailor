@@ -14,6 +14,13 @@ logger = logging.getLogger(__name__)
 COMPLETED_STATUSES = {"seeding", "seed pending"}
 
 
+def _safe_attr(obj, name: str, default=None):
+    try:
+        return getattr(obj, name, default)
+    except (KeyError, AttributeError, ValueError, TypeError):
+        return default
+
+
 @dataclass(frozen=True)
 class TorrentSnapshot:
     id: int
@@ -45,41 +52,42 @@ class TorrentSnapshot:
 
     @classmethod
     def from_torrent(cls, tor) -> "TorrentSnapshot":
-        raw_progress = getattr(tor, "progress", None)
+        raw_progress = _safe_attr(tor, "progress", None)
         if raw_progress is None:
-            percent_done = getattr(tor, "percent_done", 0.0) or 0.0
+            percent_done = _safe_attr(tor, "percent_done", 0.0) or 0.0
             raw_progress = float(percent_done) * 100.0
         progress = max(0.0, min(100.0, float(raw_progress)))
 
         eta_seconds: Optional[int] = None
-        try:
-            raw_eta = getattr(tor, "eta", None)
-            if isinstance(raw_eta, timedelta):
-                seconds = int(raw_eta.total_seconds())
-                if seconds >= 0:
-                    eta_seconds = seconds
-            elif isinstance(raw_eta, (int, float)) and raw_eta >= 0:
-                eta_seconds = int(raw_eta)
-        except (ValueError, TypeError):
-            eta_seconds = None
+        raw_eta = _safe_attr(tor, "eta", None)
+        if isinstance(raw_eta, timedelta):
+            seconds = int(raw_eta.total_seconds())
+            if seconds >= 0:
+                eta_seconds = seconds
+        elif isinstance(raw_eta, (int, float)) and raw_eta >= 0:
+            eta_seconds = int(raw_eta)
 
-        raw_status = getattr(tor, "status", "unknown")
+        raw_status = _safe_attr(tor, "status", "download pending")
         status_str = str(raw_status.value if hasattr(raw_status, "value") else raw_status)
 
+        hash_val = _safe_attr(tor, "hash_string", None)
+        if not hash_val:
+            hash_val = _safe_attr(tor, "hashString", "")
+
         return cls(
-            id=int(getattr(tor, "id", 0)),
-            hash_string=str(getattr(tor, "hash_string", getattr(tor, "hashString", "")) or ""),
-            name=str(getattr(tor, "name", "") or "Unknown Torrent"),
+            id=int(_safe_attr(tor, "id", 0) or 0),
+            hash_string=str(hash_val or ""),
+            name=str(_safe_attr(tor, "name", "") or "Unknown Torrent"),
             status=status_str,
             progress=progress,
-            total_size=int(getattr(tor, "total_size", 0) or 0),
-            left_until_done=int(getattr(tor, "left_until_done", 0) or 0),
-            rate_download=int(getattr(tor, "rate_download", 0) or 0),
+            total_size=int(_safe_attr(tor, "total_size", 0) or 0),
+            left_until_done=int(_safe_attr(tor, "left_until_done", 0) or 0),
+            rate_download=int(_safe_attr(tor, "rate_download", 0) or 0),
             eta_seconds=eta_seconds,
-            peers_connected=int(getattr(tor, "peers_connected", 0) or 0),
-            peers_sending=int(getattr(tor, "peers_sending_to_us", 0) or 0),
-            error=int(getattr(tor, "error", 0) or 0),
-            error_string=str(getattr(tor, "error_string", "") or ""),
+            peers_connected=int(_safe_attr(tor, "peers_connected", 0) or 0),
+            peers_sending=int(_safe_attr(tor, "peers_sending_to_us", 0) or 0),
+            error=int(_safe_attr(tor, "error", 0) or 0),
+            error_string=str(_safe_attr(tor, "error_string", "") or ""),
         )
 
 

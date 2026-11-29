@@ -341,5 +341,61 @@ class TestRPASingleShotDownload(unittest.TestCase):
             self.assertEqual(results, [])
 
 
+class TestTorrentSnapshotMinimalFields(unittest.TestCase):
+    def test_from_torrent_handles_missing_fields_raising_keyerror(self):
+        fake_tx_rpc = types.ModuleType("transmission_rpc")
+        fake_tx_rpc.Client = object
+        fake_tx_rpc.error = types.SimpleNamespace(TransmissionError=Exception)
+        fake_dotenv = types.ModuleType("dotenv")
+        fake_dotenv.load_dotenv = lambda: None
+
+        class MinimalAddTorrentResult:
+            id = 42
+            name = "The Perfect Run 3"
+            hashString = "36cf95aa742631cb85ce73f252dbc512713e7576"
+
+            @property
+            def progress(self):
+                raise KeyError("sizeWhenDone")
+
+            @property
+            def percent_done(self):
+                raise KeyError("percentDone")
+
+            @property
+            def status(self):
+                raise KeyError("status")
+
+            @property
+            def eta(self):
+                raise KeyError("eta")
+
+            @property
+            def total_size(self):
+                raise KeyError("totalSize")
+
+            @property
+            def left_until_done(self):
+                raise KeyError("leftUntilDone")
+
+            @property
+            def rate_download(self):
+                raise KeyError("rateDownload")
+
+        with patch.dict(sys.modules, {"transmission_rpc": fake_tx_rpc, "dotenv": fake_dotenv}):
+            import importlib
+            import transmission as tx_mod
+
+            importlib.reload(tx_mod)
+            snap = tx_mod.TorrentSnapshot.from_torrent(MinimalAddTorrentResult())
+
+        self.assertEqual(snap.id, 42)
+        self.assertEqual(snap.hash_string, "36cf95aa742631cb85ce73f252dbc512713e7576")
+        self.assertEqual(snap.name, "The Perfect Run 3")
+        self.assertEqual(snap.progress, 0.0)
+        self.assertEqual(snap.status, "download pending")
+        self.assertIsNone(snap.eta_seconds)
+
+
 if __name__ == "__main__":
     unittest.main()
