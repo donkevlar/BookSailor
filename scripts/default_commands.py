@@ -1,165 +1,543 @@
 import asyncio
-import os
-from interactions import *
-from interactions.api.events import *
-import rpa as r
 import logging
-from transmission import TransmissionClient
+import os
+import time
+from typing import Optional
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
+from interactions import (
+    ActionRow,
+    Button,
+    ButtonStyle,
+    Embed,
+    Extension,
+    IntervalTrigger,
+    OptionType,
+    SlashContext,
+    StringSelectMenu,
+    StringSelectOption,
+    Task,
+    listen,
+    slash_command,
+    slash_option,
+)
+from interactions.api.events import Component
+
+from download_tracker import (
+    DownloadEvent,
+    DownloadTracker,
+    SearchSession,
+    SearchSessionStore,
+    TrackedDownload,
+    format_bytes,
+    format_duration,
+    format_speed,
+    format_status_label,
+    render_progress_bar,
+)
+import rpa as r
+from transmission import TorrentSnapshot, TransmissionClient
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_BASE_URL = os.getenv("AUDIOBOOKBAY_BASE_URL", "https://audiobookbay.lu").rstrip("/")
+POLL_INTERVAL_SECONDS = max(10, int(os.getenv("DOWNLOAD_POLL_INTERVAL_SECONDS", "30")))
+STALLED_ALERT_MINUTES = max(1, int(os.getenv("STALLED_ALERT_MINUTES", "10")))
+MAX_SELECT_OPTIONS = 25
+
+
+def _truncate(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 3].rstrip() + "..."
+
+
+def _accepted_domains() -> set[str]:
+    domains = {"audiobookbay.lu"}
+    parsed = urlparse(DEFAULT_BASE_URL)
+    if parsed.netloc:
+        domains.add(parsed.netloc.lower().replace("www.", ""))
+    extra = os.getenv("ACCEPTED_BOOK_DOMAINS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().lower().replace("www.", "")
+        if cleaned:
+            domains.add(cleaned)
+    return domains
+
 
 class BookSearch(Extension):
     def __init__(self, bot):
-        self.rpa = None
-        self.book_result = []
-        self.active_torrents = []
-        self.latest_torrent = None
+        self.bot = bot
+        self.tracker = DownloadTracker(
+            stalled_threshold_seconds=STALLED_ALERT_MINUTES * 60,
+            progress_step_percent=1.0,
+            missing_checks_before_removed=2,
+        )
+        self.search_sessions = SearchSessionStore(ttl_seconds=900)
 
-    # Functions --------------
-    async def book_search_rpa(self, query: str):
-        self.rpa = r.WebsiteNavigationRPA(username=os.getenv('USERNAME'), password=os.getenv('PASSWORD'),
-                                          base_url="https://audiobookbay.lu", download_dir=os.getenv('DOWNLOAD_DIR'))
-        self.rpa.nav_login_page()
-        self.rpa.handle_login()
-        results = self.rpa.get_search_result_titles(query)
-        return results
+    # Helpers --------------
 
-    @Task.create(trigger=IntervalTrigger(minutes=1))
-    async def tor_status_check(self):
-        latest = self.latest_torrent
-        if latest or self.active_torrents:
-            logger.info(f"Verifying is torrents: {latest} or any of the {len(self.active_torrents)} active torrents has finished downloading...")
-            t = TransmissionClient()
-            torrents = t.get_torrents()
-            approved_torrent_list = []
-            for tor in torrents:
-                current_status = tor.status
-                approved = {"seeding", "seed pending"}
-                if current_status in approved:
-                    logger.debug(f"Finished Torrent Found! {tor.name}")
-                    approved_torrent_list.append(tor.name)
+    def _create_rpa(self) -> r.WebsiteNavigationRPA:
+        return r.WebsiteNavigationRPA(
+            username=os.getenv("USERNAME"),
+            password=os.getenv("PASSWORD"),
+            base_url=DEFAULT_BASE_URL,
+            download_dir=os.getenv("DOWNLOAD_DIR"),
+        )
 
-            if latest in approved_torrent_list or any(t in approved_torrent_list for t in self.active_torrents):
-                await self.bot.owner.send(f"Download finished for {approved_torrent_list[0]}")
-                self.latest_torrent = None
-                self.active_torrents = [
-                    t for t in self.active_torrents
-                    if t not in approved_torrent_list
-                ]
+    async def book_search_rpa(self, query: str) -> list[tuple[str, str]]:
+        def _run_search():
+            client = self._create_rpa()
+            return client.get_search_result_titles(query)
+
+        return await asyncio.to_thread(_run_search)
+
+    def _ensure_monitor_running(self) -> None:
+        if not getattr(self.tor_status_check, "running", False):
+            try:
+                self.tor_status_check.start()
+                logger.info(
+                    f"Started download monitor task (poll interval: {POLL_INTERVAL_SECONDS}s)."
+                )
+            except Exception as exc:
+                logger.warning(f"Could not start download monitor task: {exc}")
+
+    def _build_download_embed(
+        self,
+        dl: TrackedDownload,
+        snapshot: Optional[TorrentSnapshot] = None,
+        state: str = "downloading",
+        detail: str = "",
+    ) -> Embed:
+        color_map = {
+            "starting": 0x3498DB,
+            "downloading": 0x3498DB,
+            "completed": 0x2ECC71,
+            "stalled": 0xF39C12,
+            "error": 0xE74C3C,
+            "removed": 0x95A5A6,
+        }
+        title_prefix_map = {
+            "starting": "Starting Download",
+            "downloading": "Downloading",
+            "completed": "Download Complete",
+            "stalled": "Download Stalled",
+            "error": "Download Error",
+            "removed": "Download Removed",
+        }
+
+        embed = Embed(
+            title=f"{title_prefix_map.get(state, 'Download Update')}: {_truncate(dl.title, 200)}",
+            color=color_map.get(state, 0x3498DB),
+        )
+
+        if dl.author:
+            embed.add_field(name="Author", value=dl.author, inline=True)
+        embed.add_field(name="Requested By", value=f"<@{dl.requester_id}>", inline=True)
+
+        if snapshot is not None:
+            progress = 100.0 if state == "completed" else snapshot.progress
+            embed.add_field(
+                name="Progress",
+                value=render_progress_bar(progress),
+                inline=False,
+            )
+            embed.add_field(
+                name="Status",
+                value=format_status_label(snapshot.status),
+                inline=True,
+            )
+
+            if state == "completed":
+                elapsed = int(max(0, time.time() - dl.started_at))
+                embed.add_field(name="Total Size", value=format_bytes(snapshot.total_size), inline=True)
+                embed.add_field(name="Elapsed Time", value=format_duration(elapsed), inline=True)
             else:
-                logger.info(f"Torrent {latest} is still downloading...")
+                if snapshot.total_size > 0:
+                    downloaded = max(0, snapshot.total_size - snapshot.left_until_done)
+                    size_text = f"{format_bytes(downloaded)} / {format_bytes(snapshot.total_size)}"
+                else:
+                    size_text = "Fetching metadata..."
+                embed.add_field(name="Size", value=size_text, inline=True)
+                embed.add_field(name="Speed", value=format_speed(snapshot.rate_download), inline=True)
+                embed.add_field(name="ETA", value=format_duration(snapshot.eta_seconds), inline=True)
+                embed.add_field(
+                    name="Peers",
+                    value=f"{snapshot.peers_sending} sending / {snapshot.peers_connected} connected",
+                    inline=True,
+                )
+        else:
+            if state == "starting":
+                embed.add_field(name="Progress", value=render_progress_bar(0.0), inline=False)
+                embed.add_field(name="Status", value="Queued in Transmission", inline=True)
 
-            if len(self.active_torrents) < 1:
-                self.tor_status_check.stop()
+        if detail:
+            embed.add_field(name="Details", value=_truncate(detail, 1000), inline=False)
 
-    # Commands
+        embed.set_footer(text=f"Torrent ID: {dl.torrent_id}")
+        return embed
 
-    @slash_command(name='request-book',
-                   description="Find a book. Important! This will do its best, but can still fail.")
-    @slash_option(name="book",
-                  description="Book Title. Please be as accurate as possible ex: 'HWFWM 11', and not just 'HWFWM'.",
-                  opt_type=OptionType.STRING, required=True)
+    async def _update_status_message(self, dl: TrackedDownload, embed: Embed) -> None:
+        if not dl.channel_id or not dl.status_message_id:
+            return
+        try:
+            channel = await self.bot.fetch_channel(dl.channel_id)
+            if channel is None:
+                return
+            message = await channel.fetch_message(dl.status_message_id)
+            if message is not None:
+                await message.edit(embed=embed)
+        except Exception as exc:
+            logger.debug(f"Could not edit status message for {dl.title}: {exc}")
+
+    async def _send_channel_alert(
+        self, dl: TrackedDownload, content: str, embed: Optional[Embed] = None
+    ) -> None:
+        if not dl.channel_id:
+            return
+        try:
+            channel = await self.bot.fetch_channel(dl.channel_id)
+            if channel is not None:
+                await channel.send(content=content, embed=embed)
+        except Exception as exc:
+            logger.warning(f"Could not send channel notification for {dl.title}: {exc}")
+
+    async def _notify_owner(self, message: str) -> None:
+        try:
+            owner = getattr(self.bot, "owner", None)
+            if owner is not None:
+                await owner.send(message)
+        except Exception as exc:
+            logger.warning(f"Could not DM bot owner: {exc}")
+
+    async def _handle_download_event(self, event: DownloadEvent) -> None:
+        dl = event.download
+        snap = event.snapshot
+
+        if event.kind == "progress":
+            embed = self._build_download_embed(dl, snap, state="downloading")
+            await self._update_status_message(dl, embed)
+
+        elif event.kind == "completed":
+            embed = self._build_download_embed(dl, snap, state="completed")
+            await self._update_status_message(dl, embed)
+            elapsed = format_duration(int(max(0, time.time() - dl.started_at)))
+            size_info = f" ({format_bytes(snap.total_size)})" if snap and snap.total_size > 0 else ""
+            await self._send_channel_alert(
+                dl,
+                content=f"<@{dl.requester_id}> Download finished for **{dl.title}**{size_info} in {elapsed}!",
+            )
+            await self._notify_owner(
+                f"Download finished for **{dl.title}**{size_info} (requested by **{dl.requester_name}**)."
+            )
+            logger.info(f"Download completed for '{dl.title}' (torrent ID {dl.torrent_id}).")
+
+        elif event.kind == "stalled":
+            embed = self._build_download_embed(dl, snap, state="stalled", detail=event.detail)
+            await self._update_status_message(dl, embed)
+            await self._send_channel_alert(
+                dl,
+                content=(
+                    f"<@{dl.requester_id}> Download for **{dl.title}** appears stalled "
+                    f"(no progress for {STALLED_ALERT_MINUTES}+ min). It may have few or no active seeders."
+                ),
+            )
+            await self._notify_owner(
+                f"Download stalled for **{dl.title}** (requested by **{dl.requester_name}**)."
+            )
+            logger.warning(f"Download stalled for '{dl.title}' (torrent ID {dl.torrent_id}).")
+
+        elif event.kind == "error":
+            embed = self._build_download_embed(dl, snap, state="error", detail=event.detail)
+            await self._update_status_message(dl, embed)
+            await self._send_channel_alert(
+                dl,
+                content=f"<@{dl.requester_id}> Transmission reported an error for **{dl.title}**: {event.detail}",
+            )
+            await self._notify_owner(
+                f"Transmission error for **{dl.title}** (requested by **{dl.requester_name}**): {event.detail}"
+            )
+            logger.error(f"Transmission error for '{dl.title}': {event.detail}")
+
+        elif event.kind == "removed":
+            embed = self._build_download_embed(dl, None, state="removed", detail=event.detail)
+            await self._update_status_message(dl, embed)
+            await self._send_channel_alert(
+                dl,
+                content=f"<@{dl.requester_id}> Tracking stopped for **{dl.title}**: {event.detail}",
+            )
+            logger.info(f"Tracked torrent '{dl.title}' (ID {dl.torrent_id}) was removed from Transmission.")
+
+    async def _start_download_from_url(
+        self,
+        ctx,
+        url: str,
+        fallback_title: Optional[str] = None,
+    ) -> bool:
+        def _fetch_and_queue():
+            rpa_client = self._create_rpa()
+            details = rpa_client.fetch_book_download(url)
+            download_target = details.get("download_target")
+            if not download_target:
+                return details, None, None
+
+            tx = TransmissionClient()
+            torrent = tx.load_torrent(file_path=download_target)
+            return details, torrent, tx.web_url
+
+        try:
+            details, torrent, tx_web_url = await asyncio.to_thread(_fetch_and_queue)
+        except Exception as exc:
+            logger.error(f"Error while fetching/queuing download for {url}: {exc}", exc_info=True)
+            await ctx.send(
+                f"An error occurred while preparing the download for **{fallback_title or url}**. "
+                "Please check the logs or try again later."
+            )
+            return False
+
+        title = details.get("title") or fallback_title or "Unknown Book"
+        author = details.get("author")
+
+        if not details.get("download_target"):
+            await ctx.send(
+                f"Could not find a magnet link or torrent download for **{title}**. "
+                "Please try another listing."
+            )
+            return False
+
+        if torrent is None:
+            await ctx.send(
+                f"An error occurred while transferring **{title}** to Transmission. "
+                "Please reach out to the server owner for more details."
+            )
+            return False
+
+        snapshot = TorrentSnapshot.from_torrent(torrent)
+        dl = TrackedDownload(
+            torrent_id=snapshot.id,
+            torrent_hash=snapshot.hash_string,
+            title=title,
+            author=author,
+            requester_id=int(ctx.user.id),
+            requester_name=getattr(ctx.user, "display_name", str(ctx.user)),
+        )
+
+        initial_embed = self._build_download_embed(dl, snapshot, state="starting")
+        status_msg = await ctx.send(embed=initial_embed)
+        if status_msg is not None:
+            dl.status_message_id = int(status_msg.id)
+            channel = getattr(status_msg, "channel", None)
+            if channel is not None:
+                dl.channel_id = int(channel.id)
+            elif getattr(ctx, "channel_id", None):
+                dl.channel_id = int(ctx.channel_id)
+
+        self.tracker.add(dl)
+        self._ensure_monitor_running()
+
+        author_suffix = f" by {author}" if author else ""
+        await self._notify_owner(
+            f"User **{dl.requester_name}** started downloading **{title}**{author_suffix}. "
+            f"Monitor in Transmission: {tx_web_url}"
+        )
+        logger.info(f"Queued download for '{title}' (torrent ID {dl.torrent_id}).")
+        return True
+
+    # Background Monitor --------------
+
+    @Task.create(trigger=IntervalTrigger(seconds=POLL_INTERVAL_SECONDS))
+    async def tor_status_check(self):
+        if not self.tracker.has_active():
+            self.tor_status_check.stop()
+            return
+
+        logger.debug(
+            f"Checking Transmission progress for {len(self.tracker.active_downloads())} active download(s)..."
+        )
+        snapshots = await asyncio.to_thread(lambda: TransmissionClient().get_torrent_snapshots())
+        if snapshots is None:
+            logger.warning("Skipping progress check: Transmission is currently unreachable.")
+            return
+
+        events = self.tracker.evaluate(snapshots)
+        for event in events:
+            await self._handle_download_event(event)
+
+        if not self.tracker.has_active():
+            logger.info("No active tracked downloads remaining; pausing monitor task.")
+            self.tor_status_check.stop()
+
+    # Commands --------------
+
+    @slash_command(
+        name="request-book",
+        description="Find a book. Important! This will do its best, but can still fail.",
+    )
+    @slash_option(
+        name="book",
+        description="Book Title. Please be as accurate as possible ex: 'HWFWM 11', and not just 'HWFWM'.",
+        opt_type=OptionType.STRING,
+        required=True,
+    )
     async def get_book(self, ctx: SlashContext, book: str):
         await ctx.defer()
-        options = []
 
-        results = await self.book_search_rpa(book)
-        is_valid = False
-
-        if results:
-            count = 0
-            for title, url in results:
-                count += 1
-                if len(title) <= 100:
-                    options.append(StringSelectOption(label=title, value=str(count)))
-                    self.book_result.append({"id": count, "title": title, "url": url})
-                    is_valid = True
-
-            # Components
-            components: list[ActionRow] = [
-                ActionRow(
-                    StringSelectMenu(
-                        options,  # NOQA
-                        min_values=1,
-                        max_values=1,
-                        placeholder="",
-                        custom_id='book_select_menu'
-                    )
-                ),
-                ActionRow(
-                    Button(
-                        style=ButtonStyle.RED,
-                        label="Cancel",
-                        custom_id="cancel_button"
-                    )
-                )
-
-            ]
-
-            if is_valid:
-                await ctx.send(components=components, delete_after=120)
-            else:
-                await ctx.send("Results were inconclusive, please try another title!", ephemeral=True)
-
-        else:
+        try:
+            results = await self.book_search_rpa(book)
+        except Exception as exc:
+            logger.error(f"Search failed for query '{book}': {exc}", exc_info=True)
             await ctx.send(
-                "No results found! Please try another title. Please try visiting the source [website](<https://audiobookbay.lu>) for more results. "
-                "Note if you find the desired book, use the `/direct-download` command and paste the url of the book page.",
-                ephemeral=True)
+                "An error occurred while searching for that book. Please try again shortly.",
+                ephemeral=True,
+            )
+            return
 
-    @slash_command(name="direct-download",
-                   description="Use an accepted url format to directly download a book.")
-    @slash_option(name='url', description='URL of the book you want to download.', opt_type=OptionType.STRING,
-                  required=True)
+        if not results:
+            await ctx.send(
+                f"No results found for **{book}**! Please try another title or visit the source "
+                f"[website](<{DEFAULT_BASE_URL}>) for more results. "
+                "If you find the desired book, use `/direct-download` and paste the URL of the book page.",
+                ephemeral=True,
+            )
+            return
+
+        options: list[StringSelectOption] = []
+        session_results: dict[str, dict[str, str]] = {}
+
+        for idx, (title, url) in enumerate(results[:MAX_SELECT_OPTIONS], start=1):
+            key = str(idx)
+            label = _truncate(title, 100)
+            options.append(StringSelectOption(label=label, value=key))
+            session_results[key] = {"title": title, "url": url}
+
+        if not options:
+            await ctx.send("Results were inconclusive, please try another title!", ephemeral=True)
+            return
+
+        components: list[ActionRow] = [
+            ActionRow(
+                StringSelectMenu(
+                    options,  # NOQA
+                    min_values=1,
+                    max_values=1,
+                    placeholder="Select a book to download...",
+                    custom_id="book_select_menu",
+                )
+            ),
+            ActionRow(
+                Button(
+                    style=ButtonStyle.RED,
+                    label="Cancel",
+                    custom_id="cancel_button",
+                )
+            ),
+        ]
+
+        total_note = (
+            f" (showing top {len(options)} of {len(results)})"
+            if len(results) > MAX_SELECT_OPTIONS
+            else ""
+        )
+        msg = await ctx.send(
+            content=f"Found results for **{book}**{total_note}. Choose one below:",
+            components=components,
+            delete_after=180,
+        )
+        if msg is not None:
+            self.search_sessions.put(
+                int(msg.id),
+                SearchSession(
+                    requester_id=int(ctx.user.id),
+                    query=book,
+                    results=session_results,
+                ),
+            )
+
+    @slash_command(
+        name="direct-download",
+        description="Use an accepted url format to directly download a book.",
+    )
+    @slash_option(
+        name="url",
+        description="URL of the book you want to download.",
+        opt_type=OptionType.STRING,
+        required=True,
+    )
     async def url_download_comm(self, ctx: SlashContext, url: str):
-        from urllib.parse import urlparse
-
         await ctx.defer()
-        accepted_urls = ['audiobookbay.lu']
+        accepted_urls = _accepted_domains()
         logger.info(f"URL Provided: {url}")
 
-        parsed_url = urlparse(url)
-        domain = parsed_url.netloc.lower().replace('www.', '')
+        parsed_url = urlparse(url.strip())
+        domain = parsed_url.netloc.lower().replace("www.", "")
 
-        if domain in accepted_urls:
-            logger.info(f'URL Accepted: {url}')
-            try:
-                self.rpa = r.WebsiteNavigationRPA(username=os.getenv('USERNAME'), password=os.getenv('PASSWORD'),
-                                                  base_url="https://audiobookbay.lu",
-                                                  download_dir=os.getenv('DOWNLOAD_DIR'))
-                self.rpa.nav_login_page()
-                self.rpa.handle_login()
-                self.rpa.driver.get(url)
-                self.rpa.get_post_info()
-                post_title = self.rpa.title
-                post_author = self.rpa.author
-                logger.info(f"Successfully navigated to post: {post_title}, Author: {post_author}")
-                outcome = self.rpa.process_download_page()
+        if domain not in accepted_urls:
+            allowed_display = ", ".join(sorted(accepted_urls))
+            await ctx.send(
+                f"Unsupported URL format provided! URL must be from: `{allowed_display}`",
+                ephemeral=True,
+            )
+            return
 
-                if self.rpa.magnet_link or outcome:
-                    # Quit chrome session
-                    # self.rpa.quit_current_session()
+        logger.info(f"URL Accepted: {url}")
+        await self._start_download_from_url(ctx, url.strip())
 
-                    # Start transmission sequence
-                    c = TransmissionClient()
-                    torrent = c.load_torrent(file_path=self.rpa.magnet_link)
-                    if torrent:
-                        self.latest_torrent = torrent.name
-                        self.active_torrents.append(torrent.name)
-                        self.tor_status_check.start()
-                        await ctx.send(content=f"Download has begun for **{self.rpa.title}**")
-                        await self.bot.owner.send(
-                            f"User **{ctx.user.display_name}** has started the download for {self.rpa.title}. Please visit {c.host}:{c.port}.")
-                        logger.info("Transmission sequence complete!")
+    @slash_command(
+        name="downloads",
+        description="Check live progress of all active book downloads.",
+    )
+    async def list_downloads(self, ctx: SlashContext):
+        await ctx.defer()
 
-            except Exception as e:
-                print(e)
-        else:
-            await ctx.send(f'Unsupported URL format provided! URL must include {accepted_urls}', ephemeral=True)
+        snapshots = await asyncio.to_thread(lambda: TransmissionClient().get_torrent_snapshots())
+        if snapshots is None:
+            await ctx.send(
+                "Unable to reach Transmission right now. Please try again in a moment.",
+                ephemeral=True,
+            )
+            return
+
+        tracked_by_id = {dl.torrent_id: dl for dl in self.tracker.active_downloads()}
+        active_items: list[tuple[str, TorrentSnapshot, Optional[TrackedDownload]]] = []
+
+        for dl in self.tracker.active_downloads():
+            snap = snapshots.get(dl.torrent_id)
+            if snap is not None:
+                active_items.append((dl.title, snap, dl))
+
+        for snap in snapshots.values():
+            if snap.id not in tracked_by_id and not snap.is_complete:
+                active_items.append((snap.name, snap, None))
+
+        if not active_items:
+            await ctx.send("No active downloads right now.", ephemeral=True)
+            return
+
+        embed = Embed(
+            title=f"Active Downloads ({len(active_items)})",
+            color=0x3498DB,
+        )
+        for display_title, snap, dl in active_items[:10]:
+            requester_note = f" | Requested by <@{dl.requester_id}>" if dl else ""
+            size_part = (
+                f"{format_bytes(max(0, snap.total_size - snap.left_until_done))} / {format_bytes(snap.total_size)}"
+                if snap.total_size > 0
+                else "Fetching metadata..."
+            )
+            value = (
+                f"{render_progress_bar(snap.progress)}\n"
+                f"**Status:** {format_status_label(snap.status)} | "
+                f"**Speed:** {format_speed(snap.rate_download)} | "
+                f"**ETA:** {format_duration(snap.eta_seconds)}\n"
+                f"**Size:** {size_part} | "
+                f"**Peers:** {snap.peers_sending}/{snap.peers_connected}{requester_note}"
+            )
+            embed.add_field(name=_truncate(display_title, 256), value=value, inline=False)
+
+        await ctx.send(embed=embed)
 
     # Callbacks ----------------
 
@@ -168,94 +546,45 @@ class BookSearch(Extension):
         ctx = event.ctx
 
         match ctx.custom_id:
-            # Book selector from book search command
             case "book_select_menu":
+                message_id = int(ctx.message.id) if getattr(ctx, "message", None) else 0
+                session = self.search_sessions.pop(message_id, None)
+                if session is None:
+                    await ctx.send(
+                        "This search menu has expired. Please run `/request-book` again.",
+                        ephemeral=True,
+                    )
+                    return
 
-                selection = ctx.values
-                for value in selection:
-                    logger.info(f'Book Selected: {selection}')
-                    results = self.book_result
-                    for result in results:
-                        int_id = result.get('id')
-                        url = result.get('url')
-                        title = result.get('title')
+                selection = ctx.values or []
+                if not selection:
+                    await ctx.send("No selection received.", ephemeral=True)
+                    return
 
-                        if int(int_id) == int(value):
-                            # RPA Process
-                            outcome = self.rpa.process_post_by_url(title=title, url=url)
-                            # Check if using a magnet link
-                            if self.rpa.magnet_link or outcome:
+                chosen = session.results.get(str(selection[0]))
+                if chosen is None:
+                    await ctx.send(
+                        "Could not match your selection. Please run `/request-book` again.",
+                        ephemeral=True,
+                    )
+                    return
 
-                                try:
-                                    # Start transmission sequence
-                                    c = TransmissionClient()
-                                    torrent = c.load_torrent(file_path=self.rpa.magnet_link)
-                                    if torrent:
-                                        self.latest_torrent = torrent.name
-                                        self.tor_status_check.start()
-                                        await ctx.send(content=f"Download has begun for **{title}**")
-                                        await self.bot.owner.send(
-                                            f"User **{ctx.user.display_name}** has started the download for {title}. Please visit {c.host}:{c.port}.")
-                                        logger.info("Transmission sequence complete!")
-                                    else:
-                                        logger.error("Could not download torrent using magnet link.")
+                title = chosen["title"]
+                url = chosen["url"]
+                logger.info(f"Book Selected: {title} ({url})")
 
-                                        await ctx.send(
-                                            f'An error occured while attempting to transfer the book **{title}** to the server, please reach out to the server owner for more details.')
-                                        return
+                await ctx.defer()
+                try:
+                    await ctx.message.edit(content=f"Processing download for **{title}**...", components=[])
+                except Exception as exc:
+                    logger.debug(f"Could not update search message components: {exc}")
 
-                                except Exception as e:
-                                    logger.error(f"Could not download Torrent! {e}")
-
-                            # Check if file is downloaded
-                            elif self.rpa.files_downloaded:
-                                logger.info("Attempting to transfer torrent to transmission...")
-                                dir_items = os.scandir(self.rpa.download_dir)
-                                for entry in dir_items:
-                                    # Quit chrome session
-                                    # self.rpa.quit_current_session()
-                                    try:
-                                        # Start transmission sequence
-                                        c = TransmissionClient()
-                                        torrent = c.load_torrent(file_path=entry.path)
-                                        if torrent:
-                                            self.latest_torrent = torrent.name
-                                            self.tor_status_check.start()
-                                            # Give the system a moment to upload the file
-                                            await asyncio.sleep(0.5)
-                                            logger.info("File uploaded to transmission, removing from directory!")
-                                            os.remove(entry.path)
-                                            # Send owner a message
-                                            self.active_torrents.append(torrent.name)
-                                            await ctx.send(content=f"Download has begun for **{title}**")
-                                            await self.bot.owner.send(
-                                                f"User **{ctx.user.display_name}** has started the download for {title}. Please visit {c.host}:{c.port}.")
-                                            logger.info("Transmission sequence complete!")
-
-                                        else:
-                                            logger.warning("Removing file to avoid duplicates.")
-                                            os.remove(entry.path)
-
-                                            await ctx.send(
-                                                f'An error occured while attempting to transfer the book **{title}** to the server, please reach out to the server owner for more details.')
-                                            return
-                                    except Exception as e:
-                                        logger.error(f"Could not download torrent. {e}")
-
-                            else:
-                                await ctx.send(
-                                    content=f"Could not download: **{title}**. Please visit logs for more information.")
-                                # Quit chrome session
-                                # self.rpa.quit_current_session()
+                await self._start_download_from_url(ctx, url=url, fallback_title=title)
 
             case "cancel_button":
-                await ctx.edit_origin()
-                await ctx.delete()
-                self.book_result = []
-
-                # try:
-                # Quit chrome session
-                #    self.rpa.quit_current_session()
-
-                #except Exception as e:
-                #    logger.warning(f"Issue with closing chrome session, this can be safely ignored. {e}")
+                message_id = int(ctx.message.id) if getattr(ctx, "message", None) else 0
+                self.search_sessions.pop(message_id, None)
+                try:
+                    await ctx.edit_origin(content="Book search cancelled.", components=[])
+                except Exception as exc:
+                    logger.debug(f"Could not edit origin on cancel: {exc}")

@@ -38,6 +38,7 @@ class WebsiteNavigationRPA:
         self.author = None
         self.files_downloaded = False
         self.magnet_link = None
+        self.torrent_url = None
         self.current_url = None
         self.download_dir = os.path.abspath(download_dir) if download_dir else None
         self.browserless_token = os.getenv("BROWSERLESS_TOKEN")
@@ -186,6 +187,12 @@ module.exports = async ({{ page }}) => {{
       await maybeLogin();
       await page.goto(payload.url, {{ waitUntil: 'domcontentloaded' }});
 
+      const info = await page.evaluate(() => {{
+        const title = document.querySelector('h1[itemprop="name"]')?.textContent?.trim() ?? null;
+        const author = document.querySelector('span.author')?.textContent?.trim() ?? null;
+        return {{ title, author }};
+      }});
+
       let magnetLink = null;
       const magnetButton = await page.$('[id*="magnetLink"]');
       if (magnetButton) {{
@@ -196,13 +203,15 @@ module.exports = async ({{ page }}) => {{
 
       let torrentUrl = null;
       if (!magnetLink) {{
-        const torrentButton = await page.$x("//a[contains(text(), 'Torrent Free Downloads')]");
-        if (torrentButton.length) {{
-          torrentUrl = await page.evaluate((el) => el.getAttribute('href'), torrentButton[0]);
-        }}
+        torrentUrl = await page.evaluate(() => {{
+          const links = Array.from(document.querySelectorAll('a'));
+          const match = links.find((a) => (a.textContent || '').includes('Torrent Free Downloads'));
+          return match ? match.getAttribute('href') : null;
+        }});
       }}
 
       return {{
+        ...info,
         magnet_link: magnetLink,
         torrent_url: torrentUrl,
         current_url: page.url(),
@@ -270,12 +279,26 @@ module.exports = async ({{ page }}) => {{
 
     def process_post_by_url(self, title, url):
         logger.info(f"Processing download for: {title}")
+        self.title = title
         self.current_url = url
         return self.process_download_page()
+
+    def fetch_book_download(self, url: str) -> dict[str, Any]:
+        """Fetch book metadata and download target (magnet or torrent URL) in a single Browserless call."""
+        self.current_url = url
+        download_target = self.process_download_page()
+        return {
+            "title": self.title,
+            "author": self.author,
+            "magnet_link": self.magnet_link,
+            "torrent_url": self.torrent_url,
+            "download_target": download_target,
+        }
 
     def process_download_page(self):
         self.files_downloaded = False
         self.magnet_link = None
+        self.torrent_url = None
 
         if not self.current_url:
             raise ValueError("No current URL set for download processing.")
@@ -285,6 +308,10 @@ module.exports = async ({{ page }}) => {{
         try:
             result = self._execute_browserless(self._build_script("download", url=self.current_url))
             self.current_url = result.get("current_url")
+            if result.get("title"):
+                self.title = result.get("title")
+            if result.get("author"):
+                self.author = result.get("author")
             self.magnet_link = result.get("magnet_link")
 
             if self.magnet_link:
@@ -295,6 +322,7 @@ module.exports = async ({{ page }}) => {{
             if torrent_url:
                 if not torrent_url.startswith("http"):
                     torrent_url = urljoin(self.base_url, torrent_url)
+                self.torrent_url = torrent_url
                 logger.info(f"Found torrent download URL: {torrent_url}")
                 return torrent_url
 
