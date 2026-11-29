@@ -180,18 +180,45 @@ class BookSearch(Extension):
         embed.set_footer(text=f"Torrent ID: {dl.torrent_id}")
         return embed
 
-    async def _update_status_message(self, dl: TrackedDownload, embed: Embed) -> None:
-        if not dl.channel_id or not dl.status_message_id:
+    def _is_owner(self, user_id: int) -> bool:
+        owner = getattr(self.bot, "owner", None)
+        return owner is not None and int(owner.id) == int(user_id)
+
+    async def _edit_message_embed(self, channel_id: Optional[int], message_id: Optional[int], embed: Embed) -> None:
+        if not channel_id or not message_id:
             return
         try:
-            channel = await self.bot.fetch_channel(dl.channel_id)
+            channel = await self.bot.fetch_channel(channel_id)
             if channel is None:
                 return
-            message = await channel.fetch_message(dl.status_message_id)
+            message = await channel.fetch_message(message_id)
             if message is not None:
                 await message.edit(embed=embed)
         except Exception as exc:
-            logger.debug(f"Could not edit status message for {dl.title}: {exc}")
+            logger.debug(f"Could not edit status message {message_id} in channel {channel_id}: {exc}")
+
+    async def _update_status_message(self, dl: TrackedDownload, embed: Embed) -> None:
+        await self._edit_message_embed(dl.channel_id, dl.status_message_id, embed)
+        if dl.owner_dm_channel_id and dl.owner_status_message_id:
+            await self._edit_message_embed(dl.owner_dm_channel_id, dl.owner_status_message_id, embed)
+
+    async def _send_owner_progress_card(self, dl: TrackedDownload, embed: Embed) -> None:
+        if self._is_owner(dl.requester_id):
+            return
+        try:
+            owner = getattr(self.bot, "owner", None)
+            if owner is None:
+                return
+            owner_msg = await owner.send(embed=embed)
+            if owner_msg is not None:
+                dl.owner_status_message_id = int(owner_msg.id)
+                dm_channel = getattr(owner_msg, "channel", None)
+                if dm_channel is not None:
+                    dl.owner_dm_channel_id = int(dm_channel.id)
+                elif getattr(owner_msg, "_channel_id", None):
+                    dl.owner_dm_channel_id = int(owner_msg._channel_id)
+        except Exception as exc:
+            logger.warning(f"Could not send progress card DM to bot owner: {exc}")
 
     async def _send_channel_alert(
         self, dl: TrackedDownload, content: str, embed: Optional[Embed] = None
@@ -230,9 +257,10 @@ class BookSearch(Extension):
                 dl,
                 content=f"<@{dl.requester_id}> Download finished for **{dl.title}**{size_info} in {elapsed}!",
             )
-            await self._notify_owner(
-                f"Download finished for **{dl.title}**{size_info} (requested by **{dl.requester_name}**)."
-            )
+            if not self._is_owner(dl.requester_id):
+                await self._notify_owner(
+                    f"Download finished for **{dl.title}**{size_info} (requested by **{dl.requester_name}**)."
+                )
             logger.info(f"Download completed for '{dl.title}' (torrent ID {dl.torrent_id}).")
 
         elif event.kind == "stalled":
@@ -245,9 +273,10 @@ class BookSearch(Extension):
                     f"(no progress for {STALLED_ALERT_MINUTES}+ min). It may have few or no active seeders."
                 ),
             )
-            await self._notify_owner(
-                f"Download stalled for **{dl.title}** (requested by **{dl.requester_name}**)."
-            )
+            if not self._is_owner(dl.requester_id):
+                await self._notify_owner(
+                    f"Download stalled for **{dl.title}** (requested by **{dl.requester_name}**)."
+                )
             logger.warning(f"Download stalled for '{dl.title}' (torrent ID {dl.torrent_id}).")
 
         elif event.kind == "error":
@@ -257,9 +286,10 @@ class BookSearch(Extension):
                 dl,
                 content=f"<@{dl.requester_id}> Transmission reported an error for **{dl.title}**: {event.detail}",
             )
-            await self._notify_owner(
-                f"Transmission error for **{dl.title}** (requested by **{dl.requester_name}**): {event.detail}"
-            )
+            if not self._is_owner(dl.requester_id):
+                await self._notify_owner(
+                    f"Transmission error for **{dl.title}** (requested by **{dl.requester_name}**): {event.detail}"
+                )
             logger.error(f"Transmission error for '{dl.title}': {event.detail}")
 
         elif event.kind == "removed":
@@ -335,14 +365,10 @@ class BookSearch(Extension):
             elif getattr(ctx, "channel_id", None):
                 dl.channel_id = int(ctx.channel_id)
 
+        await self._send_owner_progress_card(dl, initial_embed)
         self.tracker.add(dl)
         self._ensure_monitor_running()
 
-        author_suffix = f" by {author}" if author else ""
-        await self._notify_owner(
-            f"User **{dl.requester_name}** started downloading **{title}**{author_suffix}. "
-            f"Monitor in Transmission: {tx_web_url}"
-        )
         logger.info(f"Queued download for '{title}' (torrent ID {dl.torrent_id}).")
         return True
 

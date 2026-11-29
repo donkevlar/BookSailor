@@ -62,6 +62,8 @@ class TrackedDownload:
     author: Optional[str] = None
     channel_id: Optional[int] = None
     status_message_id: Optional[int] = None
+    owner_dm_channel_id: Optional[int] = None
+    owner_status_message_id: Optional[int] = None
     started_at: float = field(default_factory=time.time)
     last_progress_at: float = field(default_factory=time.time)
     last_progress: float = 0.0
