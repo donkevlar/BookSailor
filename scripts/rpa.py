@@ -202,8 +202,25 @@ export default async ({{ page }}) => {{
 
     case 'search': {{
       const cleanQuery = (payload.query || '').replace(/\\s+/g, ' ').trim();
-      const params = new URLSearchParams({{ s: cleanQuery }});
+      const searchQuery = cleanQuery.toLowerCase();
+      const params = new URLSearchParams({{ s: searchQuery, cat: 'undefined,undefined' }});
       const searchUrl = `${{payload.base_url}}/?${{params.toString()}}`;
+
+      const verifySearchApplied = async () => {{
+        const currentUrl = page.url();
+        const inputVal = await page
+          .$eval('input[name="s"]', (el) => (el.value || '').trim().toLowerCase())
+          .catch(() => '');
+        const pageTitle = (await page.title().catch(() => '')).toLowerCase();
+        const urlHasQuery = currentUrl.includes('s=');
+        const inputMatches = Boolean(inputVal) && (inputVal === searchQuery || searchQuery.includes(inputVal));
+        const titleMatches = pageTitle.includes(searchQuery) || pageTitle.includes('search');
+        return {{
+          applied: urlHasQuery && (inputMatches || titleMatches),
+          inputVal,
+          pageTitle,
+        }};
+      }};
 
       let response = await page.goto(searchUrl, {{ waitUntil: 'domcontentloaded', timeout: 30000 }});
       if (page.url().includes('/member/login')) {{
@@ -212,13 +229,15 @@ export default async ({{ page }}) => {{
       }}
 
       await page.waitForSelector('div.post, #content, input[name="s"]', {{ timeout: 12000 }}).catch(() => null);
+      let check = await verifySearchApplied();
       let results = await extractSearchResults();
       let notFound = await pageIndicatesNoResults();
 
-      if (results.length === 0 && !notFound) {{
+      if (!check.applied || (results.length === 0 && !notFound)) {{
         const searchInput = await page.$('input[name="s"]');
         if (searchInput) {{
           await searchInput.click({{ clickCount: 3 }});
+          await page.keyboard.press('Backspace');
           await searchInput.type(cleanQuery, {{ delay: 20 }});
           const submitBtn = await page.$('.searchSubmit, input[type="submit"]');
           if (submitBtn) {{
@@ -233,13 +252,16 @@ export default async ({{ page }}) => {{
             ]);
           }}
           await page.waitForSelector('div.post, #content', {{ timeout: 10000 }}).catch(() => null);
+          check = await verifySearchApplied();
           results = await extractSearchResults();
           notFound = await pageIndicatesNoResults();
         }}
       }}
 
       return {{
-        results,
+        results: check.applied ? results : [],
+        search_applied: check.applied,
+        input_value: check.inputVal,
         not_found: notFound,
         http_status: response ? response.status() : null,
         page_title: await page.title().catch(() => null),
@@ -345,7 +367,8 @@ export default async ({{ page }}) => {{
                 ]
                 logger.info(
                     f"Search for '{clean_query}' found {len(parsed)} post(s) "
-                    f"(attempt {attempt}, status={result.get('http_status')}, "
+                    f"(attempt {attempt}, applied={result.get('search_applied')}, "
+                    f"input={result.get('input_value')!r}, status={result.get('http_status')}, "
                     f"title={result.get('page_title')!r}, url={self.current_url})"
                 )
                 if parsed or result.get("not_found") or attempt == 2:

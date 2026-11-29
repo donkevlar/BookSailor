@@ -296,6 +296,8 @@ class TestRPASingleShotDownload(unittest.TestCase):
 
             script = client._build_script("search", query="  Dune   Messiah  ")
             self.assertIn("URLSearchParams", script)
+            self.assertIn("cat: 'undefined,undefined'", script)
+            self.assertIn("verifySearchApplied", script)
             self.assertIn("extractSearchResults", script)
 
             with patch.object(
