@@ -146,20 +146,49 @@ export default async ({{ page }}) => {{
       return false;
     }}
 
-    await page.goto(payload.login_url, {{ waitUntil: 'domcontentloaded' }});
-    const usernameField = await page.$('input.login-input[name="username"]');
+    await page.goto(payload.login_url, {{ waitUntil: 'domcontentloaded', timeout: 30000 }});
+    const usernameField = await page
+      .waitForSelector('input.login-input[name="username"]', {{ timeout: 8000 }})
+      .catch(() => null);
     if (!usernameField) {{
-      return false;
+      return page.url().includes('/member/users/');
     }}
 
-    await page.type('input.login-input[name="username"]', payload.username, {{ delay: 30 }});
-    await page.type('input.login-input[type="password"]', payload.password, {{ delay: 30 }});
+    await page.click('input.login-input[name="username"]', {{ clickCount: 3 }});
+    await page.type('input.login-input[name="username"]', payload.username, {{ delay: 25 }});
+    await page.click('input.login-input[type="password"]', {{ clickCount: 3 }});
+    await page.type('input.login-input[type="password"]', payload.password, {{ delay: 25 }});
     await Promise.all([
       page.click('.login-button'),
-      page.waitForNavigation({{ waitUntil: 'domcontentloaded', timeout: 10000 }}).catch(() => null),
+      page.waitForNavigation({{ waitUntil: 'domcontentloaded', timeout: 15000 }}).catch(() => null),
     ]);
 
     return page.url().includes('/member/users/');
+  }};
+
+  const extractSearchResults = async () => {{
+    return await page.evaluate(() => {{
+      const seen = new Set();
+      const items = [];
+      const posts = Array.from(document.querySelectorAll('div.post'));
+      for (const post of posts) {{
+        const link = post.querySelector('.postTitle h2 a') || post.querySelector('.postTitle a');
+        if (!link) continue;
+        const title = (link.textContent || '').replace(/\\s+/g, ' ').trim();
+        const url = link.href;
+        if (!title || !url || seen.has(url)) continue;
+        seen.add(url);
+        items.push({{ title, url }});
+      }}
+      return items;
+    }});
+  }};
+
+  const pageIndicatesNoResults = async () => {{
+    return await page.evaluate(() => {{
+      const text = (document.body?.innerText || '').toLowerCase();
+      return text.includes('not found') || text.includes('no results') || text.includes('nothing found');
+    }});
   }};
 
   await page.setUserAgent(payload.user_agent);
@@ -172,17 +201,50 @@ export default async ({{ page }}) => {{
     }}
 
     case 'search': {{
-      await maybeLogin();
-      const searchUrl = `${{payload.base_url}}/?s=${{encodeURIComponent(payload.query)}}`;
-      await page.goto(searchUrl, {{ waitUntil: 'domcontentloaded' }});
-      await page.waitForSelector('div.post', {{ timeout: 10000 }}).catch(() => null);
-      const results = await page.$$eval('div.post', (posts) =>
-        posts.map((post) => {{
-          const link = post.querySelector('.postTitle h2 a');
-          return link ? {{ title: link.textContent.trim(), url: link.href }} : null;
-        }}).filter(Boolean)
-      );
-      return {{ results, current_url: page.url() }};
+      const cleanQuery = (payload.query || '').replace(/\\s+/g, ' ').trim();
+      const params = new URLSearchParams({{ s: cleanQuery }});
+      const searchUrl = `${{payload.base_url}}/?${{params.toString()}}`;
+
+      let response = await page.goto(searchUrl, {{ waitUntil: 'domcontentloaded', timeout: 30000 }});
+      if (page.url().includes('/member/login')) {{
+        await maybeLogin();
+        response = await page.goto(searchUrl, {{ waitUntil: 'domcontentloaded', timeout: 30000 }});
+      }}
+
+      await page.waitForSelector('div.post, #content, input[name="s"]', {{ timeout: 12000 }}).catch(() => null);
+      let results = await extractSearchResults();
+      let notFound = await pageIndicatesNoResults();
+
+      if (results.length === 0 && !notFound) {{
+        const searchInput = await page.$('input[name="s"]');
+        if (searchInput) {{
+          await searchInput.click({{ clickCount: 3 }});
+          await searchInput.type(cleanQuery, {{ delay: 20 }});
+          const submitBtn = await page.$('.searchSubmit, input[type="submit"]');
+          if (submitBtn) {{
+            await Promise.all([
+              submitBtn.click(),
+              page.waitForNavigation({{ waitUntil: 'domcontentloaded', timeout: 15000 }}).catch(() => null),
+            ]);
+          }} else {{
+            await Promise.all([
+              page.keyboard.press('Enter'),
+              page.waitForNavigation({{ waitUntil: 'domcontentloaded', timeout: 15000 }}).catch(() => null),
+            ]);
+          }}
+          await page.waitForSelector('div.post, #content', {{ timeout: 10000 }}).catch(() => null);
+          results = await extractSearchResults();
+          notFound = await pageIndicatesNoResults();
+        }}
+      }}
+
+      return {{
+        results,
+        not_found: notFound,
+        http_status: response ? response.status() : null,
+        page_title: await page.title().catch(() => null),
+        current_url: page.url(),
+      }};
     }}
 
     case 'post_info': {{
@@ -264,17 +326,41 @@ export default async ({{ page }}) => {{
         logger.info("Prepared login page navigation for Browserless.")
 
     def get_search_result_titles(self, query):
-        logger.info(f"Searching for: {query}")
-
-        try:
-            result = self._execute_browserless(self._build_script("search", query=query))
-            self.current_url = result.get("current_url")
-            results = result.get("results", [])
-            logger.info(f"Found {len(results)} posts")
-            return [(item["title"], item["url"]) for item in results if item.get("title") and item.get("url")]
-        except Exception as e:
-            logger.error(f"Error during search: {e}")
+        clean_query = " ".join((query or "").split())
+        if not clean_query:
             return []
+
+        logger.info(f"Searching for: {clean_query}")
+
+        last_exc = None
+        for attempt in range(1, 3):
+            try:
+                result = self._execute_browserless(self._build_script("search", query=clean_query))
+                self.current_url = result.get("current_url")
+                results = result.get("results", [])
+                parsed = [
+                    (item["title"], item["url"])
+                    for item in results
+                    if item.get("title") and item.get("url")
+                ]
+                logger.info(
+                    f"Search for '{clean_query}' found {len(parsed)} post(s) "
+                    f"(attempt {attempt}, status={result.get('http_status')}, "
+                    f"title={result.get('page_title')!r}, url={self.current_url})"
+                )
+                if parsed or result.get("not_found") or attempt == 2:
+                    return parsed
+                logger.warning(
+                    f"Search for '{clean_query}' returned 0 posts without a 'not found' page; retrying..."
+                )
+            except Exception as e:
+                last_exc = e
+                logger.warning(f"Search attempt {attempt} failed for '{clean_query}': {e}")
+
+        if last_exc is not None:
+            logger.error(f"Error during search for '{clean_query}': {last_exc}")
+            raise last_exc
+        return []
 
     def get_post_info(self):
         if not self.current_url:

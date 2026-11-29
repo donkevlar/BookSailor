@@ -284,6 +284,58 @@ class TestRPASingleShotDownload(unittest.TestCase):
             self.assertEqual(details["download_target"], "https://audiobookbay.lu/download/mistborn.torrent")
             self.assertEqual(details["torrent_url"], "https://audiobookbay.lu/download/mistborn.torrent")
 
+    def test_search_retries_on_empty_transient_response(self):
+        fake_requests = types.ModuleType("requests")
+        fake_requests.RequestException = Exception
+        with patch.dict(sys.modules, {"requests": fake_requests}):
+            import importlib
+            import rpa as rpa_mod
+
+            importlib.reload(rpa_mod)
+            client = rpa_mod.WebsiteNavigationRPA(base_url="https://audiobookbay.lu")
+
+            script = client._build_script("search", query="  Dune   Messiah  ")
+            self.assertIn("URLSearchParams", script)
+            self.assertIn("extractSearchResults", script)
+
+            with patch.object(
+                client,
+                "_execute_browserless",
+                side_effect=[
+                    {"results": [], "not_found": False, "http_status": 200, "current_url": "https://audiobookbay.lu/?s=Dune+Messiah"},
+                    {
+                        "results": [{"title": "Dune Messiah", "url": "https://audiobookbay.lu/abss/dune-messiah"}],
+                        "not_found": False,
+                        "http_status": 200,
+                        "current_url": "https://audiobookbay.lu/?s=Dune+Messiah",
+                    },
+                ],
+            ) as mock_exec:
+                results = client.get_search_result_titles("  Dune   Messiah  ")
+
+            self.assertEqual(mock_exec.call_count, 2)
+            self.assertEqual(results, [("Dune Messiah", "https://audiobookbay.lu/abss/dune-messiah")])
+
+    def test_search_does_not_retry_when_page_indicates_not_found(self):
+        fake_requests = types.ModuleType("requests")
+        fake_requests.RequestException = Exception
+        with patch.dict(sys.modules, {"requests": fake_requests}):
+            import importlib
+            import rpa as rpa_mod
+
+            importlib.reload(rpa_mod)
+            client = rpa_mod.WebsiteNavigationRPA(base_url="https://audiobookbay.lu")
+
+            with patch.object(
+                client,
+                "_execute_browserless",
+                return_value={"results": [], "not_found": True, "http_status": 200, "current_url": "https://audiobookbay.lu/?s=nonexistent"},
+            ) as mock_exec:
+                results = client.get_search_result_titles("nonexistent")
+
+            mock_exec.assert_called_once()
+            self.assertEqual(results, [])
+
 
 if __name__ == "__main__":
     unittest.main()
