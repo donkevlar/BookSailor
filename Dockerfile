@@ -1,5 +1,7 @@
 FROM python:3.13-slim-bookworm
 
+LABEL version="2.0"
+
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
     wget \
