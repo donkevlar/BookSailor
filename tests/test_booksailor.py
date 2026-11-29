@@ -238,6 +238,8 @@ class TestRPASingleShotDownload(unittest.TestCase):
             self.assertIn("export default async", script)
             self.assertNotIn("module.exports", script)
             self.assertNotIn("page.$x", script)
+            self.assertIn('#magnetIcon[href^="magnet:"]', script)
+            self.assertIn("info hash", script)
             self.assertIn("Torrent Free Downloads", script)
 
             with patch.object(

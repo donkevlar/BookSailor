@@ -282,8 +282,8 @@ export default async ({{ page }}) => {{
     }}
 
     case 'download': {{
-      await maybeLogin();
-      await page.goto(payload.url, {{ waitUntil: 'domcontentloaded' }});
+      const loggedIn = await maybeLogin();
+      await page.goto(payload.url, {{ waitUntil: 'domcontentloaded', timeout: 30000 }});
 
       const info = await page.evaluate(() => {{
         const title = document.querySelector('h1[itemprop="name"]')?.textContent?.trim() ?? null;
@@ -295,8 +295,37 @@ export default async ({{ page }}) => {{
       const magnetButton = await page.$('[id*="magnetLink"]');
       if (magnetButton) {{
         await magnetButton.click();
-        await page.waitForSelector('#magnetIcon', {{ timeout: 5000 }}).catch(() => null);
-        magnetLink = await page.$eval('#magnetIcon', (el) => el.getAttribute('href')).catch(() => null);
+        await page
+          .waitForSelector('#magnetIcon[href^="magnet:"]', {{ timeout: 8000 }})
+          .catch(() => null);
+        magnetLink = await page
+          .$eval('#magnetIcon[href^="magnet:"]', (el) => el.getAttribute('href'))
+          .catch(() => null);
+      }}
+
+      if (!magnetLink) {{
+        magnetLink = await page.evaluate((fallbackTitle) => {{
+          const rows = Array.from(document.querySelectorAll('table.torrent_info tr, tr'));
+          let infoHash = null;
+          const trackers = [];
+          for (const row of rows) {{
+            const cells = row.querySelectorAll('td');
+            if (cells.length < 2) continue;
+            const label = (cells[0].textContent || '').trim().toLowerCase();
+            const value = (cells[1].textContent || '').trim();
+            if (label.includes('info hash') && /^[a-fA-F0-9]{{40}}$/.test(value)) {{
+              infoHash = value.toLowerCase();
+            }} else if (label.includes('tracker') && /^(udp|http|https):\\/\\//i.test(value)) {{
+              trackers.push(value);
+            }}
+          }}
+          if (!infoHash) return null;
+          const params = new URLSearchParams();
+          if (fallbackTitle) params.set('dn', fallbackTitle);
+          for (const tr of trackers) params.append('tr', tr);
+          const suffix = params.toString();
+          return `magnet:?xt=urn:btih:${{infoHash}}${{suffix ? '&' + suffix : ''}}`;
+        }}, info.title || '');
       }}
 
       let torrentUrl = null;
@@ -310,6 +339,7 @@ export default async ({{ page }}) => {{
 
       return {{
         ...info,
+        logged_in: loggedIn,
         magnet_link: magnetLink,
         torrent_url: torrentUrl,
         current_url: page.url(),
@@ -431,6 +461,9 @@ export default async ({{ page }}) => {{
         try:
             result = self._execute_browserless(self._build_script("download", url=self.current_url))
             self.current_url = result.get("current_url")
+            logger.info(
+                f"Download page processed (logged_in={result.get('logged_in')}, url={self.current_url})"
+            )
             if result.get("title"):
                 self.title = result.get("title")
             if result.get("author"):
