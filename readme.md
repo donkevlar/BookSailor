@@ -38,8 +38,8 @@ cp .env.example .env
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `DISCORD_TOKEN` | Yes | — | Discord bot token |
-| `USERNAME` | No | — | AudiobookBay username |
-| `PASSWORD` | No | — | AudiobookBay password |
+| `USERNAME` | Yes | — | AudiobookBay username |
+| `PASSWORD` | Yes | — | AudiobookBay password |
 | `DOWNLOAD_DIR` | No | — | Local download directory path |
 | `BROWSERLESS_URL` | Yes | `http://localhost:3000` | Base URL for your Browserless v2 container |
 | `BROWSERLESS_BASE_URL` | No | — | Alternative name for `BROWSERLESS_URL` |
